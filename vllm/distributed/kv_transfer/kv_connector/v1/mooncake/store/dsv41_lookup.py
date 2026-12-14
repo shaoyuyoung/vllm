@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import zmq
 
 from .data import BlobBlockHashes, MooncakeLookupResult
+from .metrics import LookupTelemetry, MooncakeStoreConnectorStats
 from .protocol import LOOKUP_MSG, decode_lookup_response, encode_lookup_response
 from .worker import get_zmq_rpc_path_lookup
 
@@ -50,6 +51,14 @@ def _path(config):
     return f"{directory}/canonical_lookup_{suffix}"
 
 
+class LookupFailure(MooncakeLookupResult):
+    """Local diagnostic only. Keep the wire format and zero-hit fallback."""
+
+    def __init__(self, reason: str):
+        super().__init__(0)
+        self.reason = reason
+
+
 class LookupClient:
     def __init__(self, config):
         self.path = _path(config)
@@ -60,6 +69,7 @@ class LookupClient:
         )
         if self.timeout_ms <= 0:
             raise ValueError("lookup_timeout_ms must be positive")
+        self.telemetry = LookupTelemetry()
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="CanonicalLookup"
         )
@@ -98,9 +108,29 @@ class LookupClient:
             self._context.term()
             self._context = None
 
-    def _query(self, num_tokens, hashes, start_tokens):
-        if time.monotonic() < self.unhealthy_until:
-            return MooncakeLookupResult(0)
+    def get_stats(self) -> MooncakeStoreConnectorStats | None:
+        rows = self.telemetry.drain()
+        if not rows:
+            return None
+        rows.append(
+            dict(
+                kind="slots",
+                pending=len(self.futures),
+                ready=sum(f.done() for f in self.futures.values()),
+                inflight=sum(not f.done() for f in self.inflight),
+            )
+        )
+        return MooncakeStoreConnectorStats(data={"lookup_diag": rows})
+
+    def _failure(self, reason):
+        self.telemetry.add("event", event=reason)
+        return LookupFailure(reason)
+
+    def _query(self, num_tokens, hashes, start_tokens, submitted):
+        started = time.monotonic()
+        self.telemetry.add("time", stage="queue", value=started - submitted)
+        if started < self.unhealthy_until:
+            return self._failure("cooldown")
         try:
             sock = self._get_socket()
             sock.send_multipart(
@@ -112,16 +142,22 @@ class LookupClient:
                     b"".join(hashes),
                 ]
             )
-            return decode_lookup_response(sock.recv())
-        except (zmq.ZMQError, ValueError):
+            self.telemetry.add("event", event="sent")
+            result = decode_lookup_response(sock.recv())
+            self.telemetry.add("event", event="replied")
+            return result
+        except (zmq.ZMQError, ValueError) as exc:
             # Failed REQ exchanges must not consume a subsequent request's reply.
             self._reset_socket()
             self.unhealthy_until = time.monotonic() + self.cooldown
-            return MooncakeLookupResult(0)
+            reason = "ipc_timeout" if isinstance(exc, zmq.Again) else "ipc_error"
+            return self._failure(reason)
+        finally:
+            self.telemetry.add("time", stage="ipc", value=time.monotonic() - started)
 
     def lookup(self, request_id, num_tokens, hashes, start_tokens=0):
         if self._closed:
-            return MooncakeLookupResult(0)
+            return self._failure("closed")
         # Own immutable hashes while the executor/IPC thread uses them. A request
         # id alone is insufficient after cache eviction, preemption or reentry.
         if (
@@ -131,36 +167,46 @@ class LookupClient:
             or not 0 <= start_tokens < num_tokens
         ):
             self.discard(request_id)
-            return MooncakeLookupResult(0)
+            return self._failure("invalid")
         hashes = tuple(bytes(h) for h in hashes)
         if hashes and (
             not 0 < len(hashes[0]) < 2**16
             or any(len(h) != len(hashes[0]) for h in hashes)
         ):
             self.discard(request_id)
-            return MooncakeLookupResult(0)
+            return self._failure("invalid")
         context = (num_tokens, hashes, start_tokens)
         if request_id in self.contexts and self.contexts[request_id] != context:
             self.discard(request_id)
         future = self.futures.get(request_id)
         if future is None:
             self.inflight = {f for f in self.inflight if not f.done()}
+            self.telemetry.add("depth", value=len(self.futures))
             if (
                 len(self.futures) >= self.max_pending
                 or len(self.inflight) >= self.max_pending
-                or time.monotonic() < self.unhealthy_until
             ):
-                return MooncakeLookupResult(0)
+                if any(f.done() for f in self.futures.values()):
+                    self.telemetry.add("event", event="full_with_ready")
+                return self._failure("queue_full")
+            if time.monotonic() < self.unhealthy_until:
+                return self._failure("cooldown")
             self.started[request_id] = time.monotonic()
-            future = self.executor.submit(self._query, num_tokens, hashes, start_tokens)
+            future = self.executor.submit(
+                self._query, num_tokens, hashes, start_tokens, self.started[request_id]
+            )
+            self.telemetry.add("event", event="submitted")
             self.futures[request_id] = future
             self.contexts[request_id] = context
             self.inflight.add(future)
         if not future.done():
             if time.monotonic() - self.started[request_id] > 2 * self.timeout_ms / 1000:
                 self.discard(request_id)
-                return MooncakeLookupResult(0)
+                return self._failure("wait_timeout")
             return None
+        self.telemetry.add(
+            "time", stage="consumed", value=time.monotonic() - self.started[request_id]
+        )
         del self.futures[request_id]
         self.started.pop(request_id, None)
         self.contexts.pop(request_id, None)
@@ -172,7 +218,11 @@ class LookupClient:
         self.contexts.pop(request_id, None)
         future = self.futures.pop(request_id, None)
         if future:
-            future.cancel()
+            if future.cancel():
+                event = "cancelled"
+            else:
+                event = "discarded_ready" if future.done() else "detached"
+            self.telemetry.add("event", event=event)
 
     def close(self):
         if self._closed:

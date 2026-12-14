@@ -20,7 +20,7 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from .data import MooncakeLookupResult, MooncakeStoreWorkerMetadata
 from .dsv41_layout import Manifest, build_bindings, merge_components
 from .dsv41_lookup import LookupServer
-from .metrics import MooncakeStoreConnectorStats
+from .metrics import LookupTelemetry, MooncakeStoreConnectorStats
 
 logger = init_logger(__name__)
 
@@ -88,6 +88,7 @@ class Dsv41StoreWorker:
         self.pending = {}
         self.unhealthy_until = 0.0
         self.stats = MooncakeStoreConnectorStats()
+        self.lookup_telemetry = LookupTelemetry()
         self.next_capacity_stats = 0.0
 
     def register_kv_caches(self, caches):
@@ -178,8 +179,10 @@ class Dsv41StoreWorker:
             or start_tokens % span
             or start_tokens > limit
         ):
+            self.lookup_telemetry.add("worker", reason="invalid", left=0)
             return MooncakeLookupResult(0)
         hit = start_tokens
+        aligned_end = limit // span * span
         deadline = (
             time.monotonic()
             + int(self.extra.get("lookup_timeout_ms", 1000)) / 1000 * 0.8
@@ -198,14 +201,36 @@ class Dsv41StoreWorker:
                 raise RuntimeError("Invalid canonical existence response")
             width = len(manifest.components)
             for i, end in enumerate(ends):
-                if any(result != 1 for result in exists[i * width : (i + 1) * width]):
+                chunk = exists[i * width : (i + 1) * width]
+                if any(result != 1 for result in chunk):
+                    errors = sum(x not in (0, 1) for x in chunk)
+                    if errors:
+                        self.lookup_telemetry.add("error", value=errors)
+                    self.lookup_telemetry.add(
+                        "worker",
+                        reason="item_error" if errors else "gap",
+                        left=aligned_end - hit,
+                        missing=0 if errors else sum(x == 0 for x in chunk),
+                        # Only the remainder of this already fetched batch.
+                        later=span
+                        * sum(
+                            all(x == 1 for x in exists[j * width : (j + 1) * width])
+                            for j in range(i + 1, len(ends))
+                        ),
+                    )
                     return MooncakeLookupResult(hit)
                 hit = end
             if time.monotonic() >= deadline:
                 break
+        self.lookup_telemetry.add(
+            "worker",
+            reason="budget" if hit < aligned_end else "complete",
+            left=aligned_end - hit,
+        )
         return MooncakeLookupResult(hit)
 
     def record_lookup_error(self):
+        self.lookup_telemetry.add("worker", reason="exception", left=0)
         self._trip()
         self._record("lookup_exists", time.monotonic(), 0, status="error")
         logger.warning("Canonical Store lookup failed; treating it as a cache miss")
@@ -434,6 +459,8 @@ class Dsv41StoreWorker:
                 }
             ]
             stats, self.stats = self.stats, MooncakeStoreConnectorStats()
+        if self.server is not None and (rows := self.lookup_telemetry.drain()):
+            stats.data["lookup_diag"] = rows
         return None if stats.is_empty() else stats
 
     def close(self):

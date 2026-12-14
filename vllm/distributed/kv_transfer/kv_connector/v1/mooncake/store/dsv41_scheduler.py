@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
 from .data import MooncakeStoreConnectorMetadata, MooncakeStoreWorkerMetadata
-from .dsv41_lookup import LookupClient
+from .dsv41_lookup import LookupClient, LookupFailure
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,9 @@ class Dsv41StoreScheduler:
         self.lookup_min_prompt_tokens = extra.get("lookup_min_prompt_tokens", 0)
         self.lookup_skip_short_prompt = 0
         self.lookup_skip_no_possible_increment = 0
+        # Keep the last decision until allocation. None marks an already
+        # counted request, including a preempted request awaiting readmission.
+        self._lookup_plans: dict[str, tuple[str, int] | None] = {}
         self.client = (
             LookupClient(config)
             if self.prefill and extra.get("enable_lookup", False)
@@ -83,18 +86,24 @@ class Dsv41StoreScheduler:
         )
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
-        if (
-            self.client is None
-            or not self.eligible(request)
-            or request.request_id in self.bypass
-        ):
+        if self.client is None or request.request_id in self.bypass:
             return 0, False
+
+        rid = request.request_id
+
+        def decision(reason, tokens=0):
+            if rid not in self._lookup_plans or self._lookup_plans[rid] is not None:
+                self._lookup_plans[rid] = (reason, num_computed_tokens)
+            return tokens, bool(tokens)
+
+        if not self.eligible(request):
+            return decision("ineligible")
         if request.num_prompt_tokens < self.lookup_min_prompt_tokens:
             self.lookup_skip_short_prompt += 1
-            return 0, False
+            return decision("short")
         # A complete-page load must not overwrite a partly shared local page.
         if num_computed_tokens < 0 or num_computed_tokens % self.chunk_tokens:
-            return 0, False
+            return decision("unaligned")
         max_usable_hit = (
             min(request.num_tokens - 1, len(request.block_hashes) * self.hash_tokens)
             // self.chunk_tokens
@@ -102,7 +111,7 @@ class Dsv41StoreScheduler:
         )
         if max_usable_hit <= max(num_computed_tokens, 128):
             self.lookup_skip_no_possible_increment += 1
-            return 0, False
+            return decision("no_increment")
         result = self.client.lookup(
             request.request_id,
             request.num_tokens,
@@ -110,19 +119,50 @@ class Dsv41StoreScheduler:
             start_tokens=num_computed_tokens,
         )
         if result is None:
+            # The core scheduler may override a pending result on a bypass.
+            if getattr(request, "skip_reading_prefix_cache", False):
+                decision("skip_read")
             return None, False
+        if isinstance(result, LookupFailure):
+            return decision(result.reason)
         hit = result.hit_length
         if hit <= max(num_computed_tokens, 128):
-            return 0, False
+            return decision("no_hit" if hit <= num_computed_tokens else "below_window")
         if hit % self.chunk_tokens or hit > max_usable_hit:
-            return 0, False
+            return decision("invalid")
         self.load_specs[request.request_id] = (num_computed_tokens, hit)
-        return hit - num_computed_tokens, True
+        return decision("load", hit - num_computed_tokens)
+
+    def get_lookup_stats(self):
+        return self.client.get_stats() if self.client is not None else None
+
+    def _record_admission(self, request, external):
+        plan = self._lookup_plans.get(request.request_id)
+        if plan is None or self.client is None:
+            return
+        self._lookup_plans[request.request_id] = None
+        reason, local = plan
+        if getattr(request, "skip_reading_prefix_cache", False):
+            reason = "skip_read"
+        elif reason == "load" and not external:
+            reason = "not_selected"
+        limit = min(
+            request.num_tokens - 1, len(request.block_hashes) * self.hash_tokens
+        )
+        end = limit // self.chunk_tokens * self.chunk_tokens
+        self.client.telemetry.add(
+            "admit",
+            reason=reason,
+            size="ge100k" if request.num_prompt_tokens >= 100000 else "lt100k",
+            left=max(0, end - max(0, local) - external),
+        )
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         if self.capacity_only:
             assert num_external_tokens == 0
             return
+        if self.client is not None:
+            self._record_admission(request, num_external_tokens)
         if self.eligible(request):
             self._pending_admissions[request.request_id] = request
         spec = self.load_specs.pop(request.request_id, None)
@@ -184,6 +224,7 @@ class Dsv41StoreScheduler:
             self.admitted.discard(rid)
             if rid in output.finished_req_ids:
                 self.bypass.discard(rid)
+                self._lookup_plans.pop(rid, None)
             if self.client:
                 self.client.discard(rid)
         # Allocation can re-admit a preempted request in this same step.

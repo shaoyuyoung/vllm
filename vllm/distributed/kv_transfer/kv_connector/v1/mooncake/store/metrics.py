@@ -8,9 +8,12 @@ count. Exposed to the logger via ``KVConnectorLogging`` and to Prometheus
 via ``MooncakeStorePromMetrics``.
 """
 
+import threading
 from dataclasses import dataclass
 from statistics import fmean
 from typing import Any
+
+from prometheus_client import Gauge
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -63,6 +66,17 @@ class MooncakeStoreConnectorStats(KVConnectorStats):
                         int(record.get(resource, 0)) for record in records
                     )
                 continue
+            if operation == "lookup_diag":
+                for record in records:
+                    kind = record["kind"]
+                    if kind in ("admit", "worker", "event"):
+                        reason = record.get("reason", record.get("event"))
+                        key = f"lookup_{kind}_{reason}"
+                        reduced[key] = reduced.get(key, 0) + 1
+                    elif kind == "lost":
+                        key = "lookup_dropped_events"
+                        reduced[key] = reduced.get(key, 0) + int(record["value"])
+                continue
             durations = [float(record["duration_seconds"]) for record in records]
             reduced[f"{operation}_count"] = len(records)
             reduced[f"{operation}_avg_ms"] = round(fmean(durations) * 1e3, 3)
@@ -104,6 +118,30 @@ class MooncakeStoreConnectorStats(KVConnectorStats):
         )
 
 
+class LookupTelemetry:
+    """Small per-process buffer. No request identifiers cross the stats boundary."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._rows = []
+        self._lost = 0
+
+    def add(self, kind, **values):
+        with self._lock:
+            if len(self._rows) < 4096:
+                self._rows.append(dict(kind=kind, **values))
+            else:
+                self._lost += 1
+
+    def drain(self):
+        with self._lock:
+            rows, self._rows = self._rows, []
+            lost, self._lost = self._lost, 0
+        if lost:
+            rows.append(dict(kind="lost", value=lost))
+        return rows
+
+
 class MooncakeStorePromMetrics(KVConnectorPromMetrics):
     """Prometheus metrics for Mooncake store communication."""
 
@@ -117,7 +155,7 @@ class MooncakeStorePromMetrics(KVConnectorPromMetrics):
         super().__init__(vllm_config, metric_types, labelnames, per_engine_labelvalues)
         metric_labelnames = labelnames + ["operation", "status"]
         self._metric_cache: dict[tuple[int, str, str], dict[str, PromMetric]] = {}
-        self._resource_gauge = None
+        self._resource_gauge: Gauge | None = None
 
         self._histogram_operation_time = self._histogram_cls(
             name="vllm:mooncake_store_operation_time_seconds",
@@ -162,6 +200,190 @@ class MooncakeStorePromMetrics(KVConnectorPromMetrics):
             labelnames=metric_labelnames,
         )
 
+        # Only register on first diagnostic payload (Prefill only).
+        self._diag: dict[str, PromMetric] = {}
+
+    def _init_lookup_diag(self):
+        def metric(cls, suffix, help_text, *extra, **kwargs):
+            return cls(
+                name="vllm:mooncake_lookup_" + suffix,
+                documentation=help_text,
+                labelnames=self._labelnames + list(extra),
+                **kwargs,
+            )
+
+        count, hist = self._counter_cls, self._histogram_cls
+        self._diag = {
+            "admit": metric(
+                count,
+                "admissions_total",
+                "First P allocation per request, before async GET.",
+                "reason",
+                "size",
+            ),
+            "tokens": metric(
+                count,
+                "remainder_tokens_total",
+                "Aligned suffix outside L1 and planned L2 at first allocation.",
+                "reason",
+                "size",
+            ),
+            "event": metric(
+                count,
+                "client_events_total",
+                "Client lifecycle events, including retries.",
+                "event",
+            ),
+            "worker": metric(
+                count,
+                "worker_stops_total",
+                "Worker lookups by stop condition, including discarded attempts.",
+                "reason",
+            ),
+            "left": metric(
+                count,
+                "worker_remaining_tokens_total",
+                "Unconfirmed aligned suffix at worker stop.",
+                "reason",
+            ),
+            "error": metric(
+                count,
+                "item_errors_total",
+                "Non-boolean Store replies in the first incomplete chunk.",
+            ),
+            "later": metric(
+                count,
+                "present_after_gap_tokens_total",
+                "Tokens in complete chunks after a gap in the same batch.",
+                "reason",
+            ),
+            "gap": metric(
+                hist,
+                "first_gap_missing_components",
+                "Zero-valued components at the first gap without item errors.",
+                buckets=[1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            "time": metric(
+                hist,
+                "seconds",
+                "Timing of lookup stages, in seconds.",
+                "stage",
+                buckets=[
+                    0.0005,
+                    0.001,
+                    0.005,
+                    0.01,
+                    0.025,
+                    0.05,
+                    0.1,
+                    0.2,
+                    0.4,
+                    0.8,
+                    1,
+                    1.5,
+                    2,
+                    5,
+                ],
+            ),
+            "depth": metric(
+                hist,
+                "pending_at_submit",
+                "Outstanding slots before submit or rejection, excluding polls.",
+                buckets=[0, 1, 2, 4, 8, 16, 24, 28, 31, 32],
+            ),
+            "slots": metric(
+                self._gauge_cls,
+                "slots",
+                "Last scheduler sample of outstanding lookup work.",
+                "state",
+                multiprocess_mode="mostrecent",
+            ),
+            "lost": metric(
+                count,
+                "dropped_events_total",
+                "Diagnostic records dropped at the emitter buffer limit.",
+            ),
+        }
+        for labels in self.per_engine_labelvalues.values():
+            self._diag["lost"].labels(*labels)
+            self._diag["error"].labels(*labels)
+            for event in (
+                "submitted",
+                "sent",
+                "replied",
+                "queue_full",
+                "full_with_ready",
+                "wait_timeout",
+                "cooldown",
+                "ipc_error",
+                "ipc_timeout",
+                "discarded_ready",
+                "detached",
+                "cancelled",
+                "invalid",
+                "closed",
+            ):
+                self._diag["event"].labels(*labels, event)
+            for reason in ("gap", "item_error"):
+                self._diag["later"].labels(*labels, reason)
+            for size in ("lt100k", "ge100k"):
+                for reason in (
+                    "queue_full",
+                    "cooldown",
+                    "wait_timeout",
+                    "ipc_timeout",
+                    "ipc_error",
+                    "no_hit",
+                    "load",
+                    "ineligible",
+                    "short",
+                    "no_increment",
+                    "below_window",
+                    "skip_read",
+                    "invalid",
+                    "unaligned",
+                    "not_selected",
+                    "closed",
+                ):
+                    for key in ("admit", "tokens"):
+                        self._diag[key].labels(*labels, reason, size)
+            for reason in ("budget", "item_error", "exception", "gap", "complete"):
+                self._diag["worker"].labels(*labels, reason)
+                self._diag["left"].labels(*labels, reason)
+
+    def _observe_lookup_diag(self, records, engine_idx):
+        if not self._diag:
+            self._init_lookup_diag()
+        labels = self.per_engine_labelvalues[engine_idx]
+
+        def get(key, *extra):
+            return self._diag[key].labels(*labels, *extra)
+
+        for row in records:
+            kind = row["kind"]
+            if kind == "admit":
+                pair = row["reason"], row["size"]
+                get("admit", *pair).inc()
+                get("tokens", *pair).inc(row["left"])
+            elif kind == "worker":
+                get("worker", row["reason"]).inc()
+                get("left", row["reason"]).inc(row["left"])
+                if "later" in row:
+                    get("later", row["reason"]).inc(row["later"])
+                if row.get("missing", 0):
+                    get("gap").observe(row["missing"])
+            elif kind == "event":
+                get("event", row["event"]).inc()
+            elif kind == "slots":
+                for state in ("pending", "ready", "inflight"):
+                    get("slots", state).set(row[state])
+            elif kind == "time":
+                get("time", row["stage"]).observe(row["value"])
+            elif kind == "depth":
+                get("depth").observe(row["value"])
+            elif kind in ("lost", "error"):
+                get(kind).inc(row["value"])
+
     def _get_metrics(
         self,
         engine_idx: int,
@@ -185,6 +407,9 @@ class MooncakeStorePromMetrics(KVConnectorPromMetrics):
             return
         for operation, records in transfer_stats_data.items():
             assert isinstance(records, list)
+            if operation == "lookup_diag":
+                self._observe_lookup_diag(records, engine_idx)
+                continue
             if operation == "resources":
                 if self._resource_gauge is None:
                     self._resource_gauge = self._gauge_cls(

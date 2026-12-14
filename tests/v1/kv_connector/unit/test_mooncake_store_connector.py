@@ -1165,3 +1165,37 @@ def test_canonical_lookup_path_binds_with_long_hostname_and_isolates_peers(
         assert other_endpoint != endpoint
         with context.socket(zmq.REP) as other:
             other.bind(other_endpoint)
+
+
+def test_canonical_full_queue_with_unconsumed_reply(monkeypatch):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import (
+        dsv41_lookup,
+    )
+
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config={"max_pending_lookups": 1}
+        )
+    )
+    monkeypatch.setattr(dsv41_lookup, "_path", lambda config: "unused")
+    client = dsv41_lookup.LookupClient(config)
+    try:
+        pending: Future[MooncakeLookupResult] = Future()
+        with patch.object(client.executor, "submit", return_value=pending):
+            for _ in range(3):
+                assert client.lookup("first", 257, [b"a"]) is None
+            pending.set_result(dsv41_lookup.MooncakeLookupResult(256))
+            assert client.lookup("other", 257, [b"b"]).hit_length == 0
+        stats = client.get_stats()
+        assert stats is not None
+        reduced = stats.reduce()
+        assert reduced["lookup_event_submitted"] == 1
+        assert reduced["lookup_event_queue_full"] == 1
+        assert reduced["lookup_event_full_with_ready"] == 1
+        assert client.get_stats() is None
+        assert client.lookup("first", 257, [b"a"]).hit_length == 256
+    finally:
+        client.close()

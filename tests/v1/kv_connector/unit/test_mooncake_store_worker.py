@@ -5218,9 +5218,22 @@ def test_canonical_lookup_requires_every_component_of_each_chunk():
     canonical.store = Mock()
     canonical._record = lambda *args, **kwargs: None
     canonical.extra = {}
-    canonical.store.batch_is_exist.return_value = [1] * 8 + [1] * 7 + [0] + [1] * 8
-    assert canonical.lookup(193, [b"a", b"b", b"c"]).hit_length == 64
-    assert canonical.store.batch_is_exist.call_count == 1
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.metrics import (  # noqa: E501
+        LookupTelemetry,
+    )
+
+    canonical.lookup_telemetry = LookupTelemetry()
+    for code, reason in [(0, "gap"), (-1, "item_error")]:
+        canonical.store.batch_is_exist.return_value = [1] * 15 + [code] + [1] * 8
+        assert canonical.lookup(193, [b"a", b"b", b"c"]).hit_length == 64
+        canonical.store.batch_is_exist.assert_called_once()
+        canonical.store.batch_is_exist.reset_mock()
+        rows = canonical.lookup_telemetry.drain()
+        assert rows[-1] == dict(
+            kind="worker", reason=reason, left=128, later=64, missing=int(code == 0)
+        )
+        if code < 0:
+            assert rows[0] == dict(kind="error", value=1)
     canonical.store = None
 
 
@@ -5274,7 +5287,12 @@ def _make_canonical_transfer_worker(monkeypatch, *, page_bytes=128):
     canonical.device, canonical.extra = 0, {}
     canonical.replication = object()
     canonical.completed, canonical.received, canonical.failed = {}, set(), set()
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.metrics import (  # noqa: E501
+        LookupTelemetry,
+    )
+
     canonical.stats = MooncakeStoreConnectorStats()
+    canonical.lookup_telemetry = LookupTelemetry()
     canonical.store = MagicMock()
     canonical.put_executor = MagicMock()
     canonical.get_executor = MagicMock()

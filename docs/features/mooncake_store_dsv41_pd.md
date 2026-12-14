@@ -189,6 +189,37 @@ No request IDs or hashes become metric labels. Operation samples are bounded;
 under sustained overload the oldest unreported samples can be discarded.
 GPU/Store hit tokens remain visible through existing prefix-cache statistics.
 
+### Canonical Prefill lookup diagnostics
+
+The following Prometheus names share the `vllm:mooncake_lookup_` prefix.
+Fixed labels distinguish requests, attempts and worker stops.
+
+- `admissions_total{reason,size}` counts the first allocation following a
+  lookup decision for each request. Polls, unallocated retries and preempted
+  readmissions do not increase this count. `size` splits prompts at 100,000
+  tokens. `load` means a planned transfer. Check `load_get` for actual I/O.
+  `no_hit` means no new confirmed prefix, including zero replies on worker errors.
+  `remainder_tokens_total` is the aligned range outside the local prefix and
+  selected Store load. Its contents may be absent or unusable.
+- `client_events_total{event}` counts attempts including retries. Compare
+  `submitted`, `sent`, `replied`, `queue_full`, `cooldown`, `wait_timeout`,
+  `ipc_timeout` and `ipc_error`. `full_with_ready` is a subset of `queue_full`
+  with completed replies occupying slots. Events can overlap.
+  `pending_at_submit` samples depth on submission and rejection.
+  `slots{state}` reports the latest sampled pending, ready and inflight counts.
+  `seconds{stage}` measures executor wait (`queue`), transport and server work
+  (`ipc`), and submission through consumption (`consumed`), which overlap.
+- `worker_stops_total{reason}` counts worker attempts ending in `complete`,
+  `budget`, `gap`, `item_error`, `invalid` or `exception`. The corresponding
+  `worker_remaining_tokens_total` omits unknown lengths on invalid input and
+  exceptions. `first_gap_missing_components` and `item_errors_total` refer to
+  the first incomplete chunk. `present_after_gap_tokens_total` counts complete
+  chunks behind that gap only in the batch already returned. This is evidence
+  of presence and does not guarantee a valid longer prefix.
+- `dropped_events_total` counts diagnostics lost at the 4096-record buffer
+  limit per emitter between drains. Check this before interpreting ratios.
+  KV transfer logs summarize counts by admission, event and worker stop.
+
 ## Validation scope
 
 The existing 8P+8D deployment has exercised P reload after GPU-prefix eviction,

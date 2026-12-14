@@ -1949,9 +1949,49 @@ def test_canonical_lookup_runs_when_external_increment_is_possible():
     )
 
     assert scheduler.get_num_new_matched_tokens(request, 128) == (64, True)
-    scheduler.client.lookup.assert_called_once_with("r", 512, request.block_hashes)
+    scheduler.client.lookup.assert_called_once_with(
+        "r", 512, request.block_hashes, start_tokens=128
+    )
     assert scheduler.lookup_skip_no_possible_increment == 0
     assert scheduler.load_specs == {"r": (128, 192)}
+
+
+def test_canonical_lookup_counts_first_allocation_only():
+    from unittest.mock import Mock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.dsv41_lookup import (  # noqa: E501
+        LookupFailure,
+    )
+
+    scheduler = _make_canonical_scheduler("prefill")
+    scheduler.client = Mock()
+    scheduler.client.lookup.side_effect = [
+        None,
+        MooncakeLookupResult(192),
+        LookupFailure("queue_full"),
+    ]
+    request = SimpleNamespace(
+        request_id="r",
+        num_tokens=257,
+        num_prompt_tokens=257,
+        block_hashes=[b"a", b"b", b"c", b"d"],
+        mm_features=[],
+        lora_request=None,
+        prompt_embeds=None,
+    )
+
+    # A pending poll and a hit that couldn't be allocated are not admissions.
+    assert scheduler.get_num_new_matched_tokens(request, 128) == (None, False)
+    assert scheduler.get_num_new_matched_tokens(request, 128) == (64, True)
+    scheduler.client.telemetry.add.assert_not_called()
+    assert scheduler.get_num_new_matched_tokens(request, 128) == (0, False)
+    scheduler.update_state_after_alloc(request, None, 0)
+    # Recompute after preemption must not double count the same request.
+    assert scheduler.get_num_new_matched_tokens(request, 256) == (0, False)
+    scheduler.update_state_after_alloc(request, None, 0)
+    scheduler.client.telemetry.add.assert_called_once_with(
+        "admit", reason="queue_full", size="lt100k", left=128
+    )
 
 
 def test_canonical_save_keeps_full_prefix_pinned_despite_legacy_limits():

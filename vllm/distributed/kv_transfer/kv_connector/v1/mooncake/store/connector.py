@@ -369,7 +369,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if self.connector_worker is None or getattr(self, "_canonical", False):
             return None
-        return self.connector_worker.get_mem_pool_context()
+        return cast(MooncakeStoreWorker, self.connector_worker).get_mem_pool_context()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
@@ -441,6 +441,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         if self.connector_worker is None:
+            if self._canonical and self.connector_scheduler is not None:
+                return cast(
+                    "CanonicalScheduler", self.connector_scheduler
+                ).get_lookup_stats()
             return None
         return self.connector_worker.get_kv_connector_stats()
 
