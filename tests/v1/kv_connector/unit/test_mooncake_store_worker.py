@@ -4805,6 +4805,88 @@ def test_config_defaults_to_embedded():
     assert cfg.tenant_id == mooncake_store.DEFAULT_TENANT_ID
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"enable_offload": "false"},
+        {"ssd_owner": "false"},
+        {"ssd_owner": True, "ssd_paths": ["/mnt/ssd"]},
+        {"enable_offload": True, "ssd_owner": True},
+        {"enable_offload": True, "ssd_owner": True, "ssd_paths": ["relative"]},
+        {"enable_offload": True, "ssd_paths": ["/mnt/ssd"]},
+        {
+            "enable_offload": True,
+            "mode": "standalone-store",
+            "global_segment_size": 0,
+            "ssd_owner": True,
+            "ssd_paths": ["/mnt/ssd"],
+        },
+    ],
+)
+def test_ssd_config_rejects_ambiguous_ownership(tmp_path, overrides):
+    with pytest.raises(ValueError, match="ssd_owner|ssd_paths|enable_offload"):
+        worker.MooncakeStoreConfig.from_file(
+            _write_mooncake_config(tmp_path, overrides)
+        )
+
+
+def test_canonical_ssd_owner_lifetime(monkeypatch, tmp_path):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import (
+        dsv41_worker as canonical,
+    )
+
+    roots = [tmp_path / "first", tmp_path / "second"]
+    for root in roots:
+        root.mkdir()
+    cfg = {
+        "enable_offload": True,
+        "ssd_owner": True,
+        "ssd_paths": [str(root) for root in roots],
+        "tenant_id": "tenant-a",
+    }
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", _write_mooncake_config(tmp_path, cfg))
+    store = MagicMock()
+    store.setup.return_value = store.unmount_local_disk_segment.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    group = SimpleNamespace(local_rank=3, rank_in_group=0)
+    for fn in ("get_world_group", "get_pp_group", "get_pcp_group"):
+        monkeypatch.setattr(canonical, fn, lambda: group)
+    monkeypatch.setattr(canonical, "get_ip", lambda: "127.0.0.1")
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
+
+    def start(role="prefill"):
+        config = _make_vllm_config(extra_config={"pd_role": role})
+        return canonical.Dsv41StoreWorker(config, _make_kv_cache_config())
+
+    with pytest.raises(ValueError, match="Prefill"):
+        start("decode")
+    with pytest.raises(ValueError, match="mount point"):
+        start()
+    store.setup.assert_not_called()
+    monkeypatch.setattr(canonical.Path, "is_mount", lambda path: path in roots)
+    owner = start()
+    try:
+        assert store.setup.call_args.kwargs == {
+            "tenant_id": "tenant-a",
+            "enable_ssd_offload": True,
+            "ssd_offload_path": str(roots[1] / "rank-3"),
+        }
+        with pytest.raises(RuntimeError, match="already in use"):
+            start()
+    finally:
+        owner.close()
+    store.unmount_local_disk_segment.assert_called_once()
+    start().close()
+    cfg.update(
+        mode="standalone-store", global_segment_size=0, ssd_owner=False, ssd_paths=[]
+    )
+    _write_mooncake_config(tmp_path, cfg)
+    start().close()
+    assert store.setup.call_args.kwargs == {"tenant_id": "tenant-a"}
+    assert store.unmount_local_disk_segment.call_count == 2
+
+
 def test_config_pr40900_unchanged(tmp_path):
     """A literal PR-40900 config (no mode, no enable_offload, no preferred_segment)
     parses without raising and resolves to embedded mode."""
@@ -5360,6 +5442,29 @@ def test_canonical_get_submits_while_put_is_pending(monkeypatch, pressure):
         release_put.set()
         canonical.close()
     assert canonical.build_connector_worker_meta().completed_saves == {1: 1}
+    assert not canonical.pending
+
+
+@pytest.mark.parametrize("scenario", ["ok", "short_read", "oversized"])
+def test_canonical_ssd_get_respects_staging_and_rejects_short_reads(
+    monkeypatch, scenario
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.dsv41_scheduler import (  # noqa: E501
+        Job,
+        Metadata,
+    )
+
+    canonical = _make_canonical_transfer_worker(monkeypatch, page_bytes=4096)
+    canonical._ssd_budget = 8192 if scenario == "oversized" else 16384
+    canonical.get_executor.submit.side_effect = lambda fn, *args: fn(*args)
+    read = canonical.store.batch_get_into_multi_buffers
+    read.side_effect = [[4096], [4095 if scenario == "short_read" else 4096]]
+    job = Job("ssd", ([1, 2],), (b"a", b"b"), 0, 128)
+    canonical._submit(job, saving=False)
+    outcome = canonical.get_transfer_results(set(), Metadata())
+    assert outcome.finished_recving == {"ssd"}
+    assert outcome.failed_recving == (set() if scenario == "ok" else {"ssd"})
+    assert read.call_count == (0 if scenario == "oversized" else 2)
     assert not canonical.pending
 
 

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Canonical GPU-page transfers to Mooncake's DRAM tier."""
+"""Canonical GPU-page transfers to Mooncake with optional SSD offload."""
 
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -25,9 +28,30 @@ from .metrics import LookupTelemetry, MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 
+def _claim_ssd_path(roots: list[str], rank: int, stack: ExitStack) -> str:
+    import fcntl
+
+    root = Path(roots[rank % len(roots)]).resolve(strict=True)
+    if root == Path("/") or not root.is_mount():
+        raise ValueError(f"SSD root must be a dedicated mount point: {root}")
+    path = root / f"rank-{rank}"
+    path.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    stack.callback(os.close, fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise RuntimeError(f"SSD directory already in use: {path}") from exc
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise PermissionError(f"SSD directory is not writable: {path}")
+    return str(path)
+
+
 class Dsv41StoreWorker:
     enable_kv_events = False
     kv_send_thread = None
+    _ssd_budget: int | None = None
+    _ssd_lock: ExitStack | None = None
 
     def __init__(self, config, cache_config):
         from mooncake.store import MooncakeDistributedStore, ReplicateConfig
@@ -40,16 +64,38 @@ class Dsv41StoreWorker:
             "save_decode_cache", False
         )
         store_config = MooncakeStoreConfig.load_from_config()
-        if store_config.enable_offload:
-            raise ValueError("Canonical L2 profile requires a DRAM-only Mooncake Store")
+        if store_config.ssd_owner and not self.prefill:
+            raise ValueError("Only canonical Prefill workers may own an SSD")
+        if store_config.enable_offload and self.prefill:
+            from .worker import DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES
+
+            if store_config.mode == "embedded" and not store_config.ssd_owner:
+                raise ValueError("Embedded Prefill offload requires ssd_owner")
+            self._ssd_budget = int(
+                os.getenv(
+                    "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                    str(DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES),
+                )
+            )
+            if self._ssd_budget <= 0:
+                raise ValueError("SSD staging buffer size must be positive")
         self.device = torch.accelerator.current_device_index()
         try:
-            self.store = MooncakeDistributedStore()
-            setup_mooncake_store(
-                self.store,
-                store_config,
-                rdma_utils.get_requester_local_hostname(get_ip()),
-            )
+            with ExitStack() as stack:
+                path = None
+                if store_config.ssd_owner:
+                    path = _claim_ssd_path(
+                        store_config.ssd_paths, get_world_group().local_rank, stack
+                    )
+                self.store = MooncakeDistributedStore()
+                setup_mooncake_store(
+                    self.store,
+                    store_config,
+                    rdma_utils.get_requester_local_hostname(get_ip()),
+                    ssd_offload_path=path,
+                )
+                if path is not None:
+                    self._ssd_lock = stack.pop_all()
         finally:
             # Native transport initialization may change the thread's device.
             torch.accelerator.set_device_index(self.device)
@@ -285,6 +331,30 @@ class Dsv41StoreWorker:
                 if failed:
                     self.failed.add(job.request_id)
 
+    def _load_with_ssd(self, keys, addresses, sizes, budget: int) -> None:
+        from .worker import (
+            _get_usable_disk_offload_buffer_budget_bytes,
+            _split_disk_offload_load_batches,
+        )
+
+        batches, oversized = _split_disk_offload_load_batches(
+            keys,
+            addresses,
+            sizes,
+            min(budget, _get_usable_disk_offload_buffer_budget_bytes(budget)),
+            budget,
+        )
+        if oversized is not None:
+            raise RuntimeError("Canonical Store object exceeds SSD staging budget")
+        for batch_keys, buffers, lengths in batches:
+            result = self.store.batch_get_into_multi_buffers(
+                batch_keys, buffers, lengths
+            )
+            if len(result) != len(batch_keys) or any(
+                n != sum(parts) for n, parts in zip(result, lengths, strict=True)
+            ):
+                raise RuntimeError("Incomplete canonical Store GET with SSD enabled")
+
     def _transfer(self, job, ready, saving):
         failed = False
         started = time.monotonic()
@@ -319,6 +389,9 @@ class Dsv41StoreWorker:
                             continue
                     total_keys += len(keys)
                     total_bytes += sum(sum(row) for row in sizes)
+                    if not saving and self._ssd_budget is not None:
+                        self._load_with_ssd(keys, addresses, sizes, self._ssd_budget)
+                        continue
                     result = (
                         self.store.batch_put_from_multi_buffers(
                             keys, addresses, sizes, self.replication
@@ -476,5 +549,14 @@ class Dsv41StoreWorker:
                 setattr(self, name, None)
         store = getattr(self, "store", None)
         if store is not None:
+            if self._ssd_lock is not None:
+                try:
+                    if store.unmount_local_disk_segment() != 0:
+                        logger.warning("Failed to unmount canonical SSD segment")
+                except Exception:
+                    logger.exception("Failed to unmount canonical SSD segment")
             store.close()
             self.store = None
+            if self._ssd_lock is not None:
+                self._ssd_lock.close()
+                self._ssd_lock = None

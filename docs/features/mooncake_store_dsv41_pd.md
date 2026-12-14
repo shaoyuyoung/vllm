@@ -1,4 +1,4 @@
-# DSv4.1 encoder-only PD with a canonical DRAM Store
+# DSv4.1 encoder-only PD with a canonical Mooncake Store
 
 This opt-in profile composes direct `MooncakeConnector` P→D transfer with
 `MooncakeStoreConnector` prefix persistence in the DSv4.1-Flash fork. Its canonical
@@ -128,9 +128,9 @@ must provide `register_buffer`, `batch_is_exist`,
 `batch_put_from_multi_buffers`, `batch_get_into_multi_buffers`, and synchronous
 completion of native buffer accesses when transfer calls return. Configure
 `MOONCAKE_CONFIG_PATH` on all vLLM workers as described in the
-[Store usage guide](mooncake_store_connector_usage.md). `enable_offload` must be
-false. The master and owners must also be configured for DRAM only; the vLLM
-client flag cannot verify or disable a remote owner's SSD tier.
+[Store usage guide](mooncake_store_connector_usage.md). The default is DRAM
+only. Keep `enable_offload` false on the master and clients for that profile.
+The client flag cannot verify or disable a remote owner's SSD tier.
 
 Embedded clients contribute `global_segment_size` per worker. For externally
 managed DRAM owners, use `mode="standalone-store"` with
@@ -158,6 +158,50 @@ tokens and the accepted token history. Stale output cannot advance it. Finish-ti
 jobs freeze and pin block tables before normal request cleanup, and are submitted
 on zero-forward polling steps too. The final sampled token has no KV until it has
 actually been computed; it is not published merely because sampling accepted it.
+
+## Optional local SSD tier
+
+Start the master with `--enable_offload=true`. Keep the same key format,
+hashing, lookup policy and direct P-to-D transfer. For embedded Prefill
+owners, merge these fields into the existing Store JSON on **Prefill only**.
+
+```json
+{
+  "mode": "embedded",
+  "enable_offload": true,
+  "ssd_owner": true,
+  "ssd_paths": ["/mnt/kv-ssd0", "/mnt/kv-ssd1"]
+}
+```
+
+Mount a dedicated writable directory per disk at each listed container path.
+Use a separate set of roots per instance. Each worker chooses a root by local
+rank modulo the number of roots and holds an exclusive lock on its
+`rank-<local_rank>` directory until the Store closes. Missing mounts, the
+filesystem root, and concurrent reuse of a rank directory fail startup.
+Keep the disk order stable. Enable the native SSD RPC between owners and
+requesters. The native binding must support `enable_ssd_offload`,
+`ssd_offload_path` and `unmount_local_disk_segment`.
+
+For a separate Store service, configure the external DRAM owners to offload
+and set `mode="standalone-store"`, `global_segment_size=0` and
+`enable_offload=true` on requesters. Omit `ssd_owner` and `ssd_paths` on
+requesters, including Decode. Decode can still save generated KV.
+
+Set native storage quotas **per owner** before using real disks. For the
+Bucket backend, configure the eviction policy, logical limit
+(`MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE`) and physical limit
+(`MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES`) with space for metadata and
+other owners. Monitor master memory as the number of keys grows.
+
+Use the same positive `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` on every
+owner and Prefill requester (default 1280 MiB). SSD-enabled GETs also split
+by this staging budget, including alignment and padding, using
+`VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO`. This limits one call, not aggregate
+concurrency across requesters. Oversized objects and short reads follow the
+existing request-level load failure policy. Lookup and save deduplication
+accept readable SSD-only replicas. Lookup hits alone cannot identify the
+serving tier. Enabling this profile requires coordinated deployment changes.
 
 ## Failures, reset and telemetry
 
